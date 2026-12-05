@@ -18,7 +18,7 @@ async function managerIdToken() {
   for (const doc of users.docs) {
     const data = doc.data();
     const number = String(data.employeeNumber || '').replace(/\D/g, '');
-    if (data.accountStatus === 'active' && (data.role === 'manager' || number === '400161')) {
+    if (data.accountStatus === 'active' && data.role === 'manager') {
       uid = doc.id;
       break;
     }

@@ -667,6 +667,26 @@ class AuthProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Refresh a pending request after the manager has approved it. Rebuild
+  /// scoped listeners as well as the profile so active features are ready.
+  Future<void> refreshApproval() async {
+    if (_isLoading) return;
+    final uid = _fbAuth.currentUser?.uid;
+    if (uid == null) return;
+    _isLoading = true;
+    _authError = null;
+    notifyListeners();
+    try {
+      await FirestoreService.resetAuthenticatedState();
+      await restoreSession(expectedUid: uid);
+    } catch (_) {
+      _authError = 'تعذر تحديث حالة الطلب، حاول مرة أخرى';
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+
   void refreshCurrentUser() {
     if (_currentUser != null) {
       final updated = FirestoreService.getUser(_currentUser!.uid);

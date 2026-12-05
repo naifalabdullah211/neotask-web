@@ -8,12 +8,9 @@ admin.initializeApp({
 });
 
 const db = admin.firestore();
-const FULL_ACCESS_EMPLOYEE_NUMBER = "400161";
-
 function hasManagerAccess(user) {
   return Boolean(user) && user.accountStatus === "active" &&
-    (user.role === "manager" ||
-     String(user.employeeNumber || "").trim() === FULL_ACCESS_EMPLOYEE_NUMBER);
+    user.role === "manager";
 }
 
 function taskField(task, field) {

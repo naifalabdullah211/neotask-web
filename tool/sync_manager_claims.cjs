@@ -2,10 +2,6 @@ const admin = require('firebase-admin');
 
 const PROJECT_ID = 'neotask1-ff5a4';
 
-function normalizedEmployeeNumber(value) {
-  return String(value || '').replace(/\D/g, '');
-}
-
 async function main() {
   admin.initializeApp({
     credential: admin.credential.applicationDefault(),
@@ -28,8 +24,7 @@ async function main() {
 
     const shouldBeManager =
       data.accountStatus === 'active' &&
-      (data.role === 'manager' ||
-        normalizedEmployeeNumber(data.employeeNumber) === '400161');
+      data.role === 'manager';
 
     let authUser;
     try {

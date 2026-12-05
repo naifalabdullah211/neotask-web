@@ -194,9 +194,7 @@ async function loadNeoTaskUser(token, uid) {
 }
 
 function enforceManager(user) {
-  const employeeNumber = String(user.employeeNumber || '').replace(/\D/g, '');
-  const allowed = user.role === 'manager' || employeeNumber === '400161';
-  if (!allowed || (user.accountStatus && user.accountStatus !== 'active')) {
+  if (user.role !== 'manager' || user.accountStatus !== 'active') {
     throw new Error('manager-only');
   }
 }

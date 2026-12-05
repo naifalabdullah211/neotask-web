@@ -3,36 +3,11 @@ rules_version = '2';
 // =============================================================================
 // NeoTask — Firestore Security Rules
 // =============================================================================
-// Replaces the previous `allow read, write: if true;` (fully public,
-// unauthenticated read/write to every document in the database).
-//
-// ARCHITECTURAL CONSTRAINT (see firestore_service.dart): most collections
-// are read via UNFILTERED `.collection(x).snapshots()` listeners (no
-// `.where()`), with role/ownership filtering done client-side in Dart
-// memory. Per official Firestore docs, "rules are not filters — queries are
-// all-or-nothing": a `list`/read rule that conditions on a per-document
-// field (e.g. `resource.data.assignedTo == request.auth.uid`) would make
-// these unfiltered queries FAIL ENTIRELY, not just narrow their results.
-// Reference: https://firebase.google.com/docs/firestore/security/rules-query
-//
-// Therefore this ruleset uses:
-//   READ:  `request.auth != null` (any signed-in account of THIS
-//          deployment) for the collections that are read via unfiltered
-//          listeners. This is the core fix for the reported vulnerability —
-//          previously ANYONE on the public internet, with no account at
-//          all, could read/write everything.
-//   WRITE: strict, per-field, per-role validation — writes are always
-//          single-document operations and are NOT subject to the
-//          "queries are all-or-nothing" limitation above, so real
-//          role-based/ownership enforcement IS applied here.
-//
-// RESIDUAL LIMITATION (flagged, not silently glossed over): this does NOT
-// give employee-vs-employee read isolation (e.g. employee A can technically
-// still read employee B's tasks/messages once signed in, because the
-// client's unfiltered-listen architecture requires a uniform read gate).
-// Closing that fully would require either (a) refactoring every screen to
-// use `.where()`-scoped queries matching per-role rules, or (b) moving reads
-// behind a Cloud Functions callable API. Out of scope for this pass.
+// Employee listeners use scoped queries that match these ownership and
+// participation rules. Managers and approved read-only observers retain
+// team-wide visibility. The team directory, knowledge centre, goals and
+// criteria are intentionally shared with active users. Uploaded file URLs
+// have their own delivery settings and are not protected by these rules.
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -54,14 +29,13 @@ service cloud.firestore {
     // (this is documented, standard Firestore behavior) — safe to use here
     // even though a plain employee cannot otherwise read arbitrary fields
     // of another user's profile via a client query.
-    // Full manager authority belongs to the primary manager account and to
-    // the owner's operational account 400161. The latter keeps its original
-    // user role/uid so every write remains attributable in audit history.
+    // Manager authority is granted by the protected role, never by an
+    // employee number supplied in a client-writable registration profile.
     function isManager() {
       let user = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
       return isSignedIn() &&
         user.accountStatus == 'active' &&
-        (user.role == 'manager' || user.employeeNumber == '400161');
+        user.role == 'manager';
     }
 
     // `designer` — read-only observer role (see UserRole.designer doc
@@ -75,9 +49,7 @@ service cloud.firestore {
     // designer account can never be its own author/assignee there.
     function isDesigner() {
       let user = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
-      return isActiveUser() &&
-        user.role == 'designer' &&
-        user.employeeNumber != '400161';
+      return isActiveUser() && user.role == 'designer';
     }
 
     function canReadTask(data) {
@@ -149,8 +121,8 @@ service cloud.firestore {
 
     // ---- users ----
     match /users/{uid} {
-      allow get: if isOwner(uid) || isActiveUser();
-      allow list: if isActiveUser();
+      allow get: if isOwner(uid) || (isActiveUser() && (isManager() || isDesigner()));
+      allow list: if isActiveUser() && (isManager() || isDesigner());
 
       // First-manager bootstrap is a client transaction on the Spark plan,
       // but validManagerBootstrap() binds it to the hidden one-time digest,
@@ -220,6 +192,30 @@ service cloud.firestore {
            .hasOnly(['bootstrapProof']));
 
       allow delete: if false; // soft-delete only, via accountStatus field
+    }
+
+    // Minimal directory fields used for assigning work and sending messages.
+    // Compare against the profile after the whole batch/transaction so a
+    // client cannot impersonate a colleague, expose private fields, or publish
+    // a pending/deleted/observer account in the directory.
+    match /user_directory/{uid} {
+      function validDirectoryEntry() {
+        let profile = getAfter(/databases/$(database)/documents/users/$(uid)).data;
+        let entry = request.resource.data;
+        return entry.keys().hasAll(['uid', 'name', 'employeeNumber', 'role', 'accountStatus', 'remindersEnabled']) &&
+          entry.keys().hasOnly(['uid', 'name', 'employeeNumber', 'role', 'accountStatus', 'remindersEnabled', 'profilePhotoUrl']) &&
+          profile.uid == uid && entry.uid == uid &&
+          profile.accountStatus == 'active' && profile.role != 'designer' &&
+          entry.name == profile.get('name', '') &&
+          entry.employeeNumber == profile.get('employeeNumber', '') &&
+          entry.role == profile.role && entry.accountStatus == profile.accountStatus &&
+          entry.remindersEnabled == profile.get('remindersEnabled', true) &&
+          entry.get('profilePhotoUrl', null) == profile.get('profilePhotoUrl', null);
+      }
+      allow read: if isActiveUser();
+      allow create, update: if validDirectoryEntry() &&
+        (isManager() || (isOwner(uid) && isActiveUser() && !isDesigner()) || validManagerBootstrap(uid));
+      allow delete: if isManager() || (isOwner(uid) && isActiveUser());
     }
 
     // ---- tasks ----
@@ -487,9 +483,7 @@ service cloud.firestore {
     }
 
     // ---- calendar_imports / calendar_settings ----
-    // Per-user data, but read via the same unfiltered-listen pattern as
-    // above — gated on sign-in only. No PII beyond imported event
-    // titles/times and an ICS feed URL the user supplied themselves.
+    // Personal calendar feeds and events are scoped to the account owner.
     match /calendar_imports/{docId} {
       allow read: if isActiveUser() &&
         (isManager() || isDesigner() || resource.data.userUid == request.auth.uid);
@@ -744,15 +738,7 @@ service cloud.firestore {
     //      server-time guarantees below are the closest achievable
     //      substitute using Firestore rules + transactions alone. ----
     match /polls/{pollId} {
-      // Same unfiltered-listen + client-side-filter architecture as
-      // tasks/messages above (see class-level doc comment): the poll
-      // DOCUMENT ITSELF (title/description/dates/status/aggregate counts)
-      // carries no secret content — only the per-employee VOTE (below) is
-      // secrecy-sensitive. RESIDUAL LIMITATION (flagged, consistent with
-      // the existing tasks/messages limitation documented above): any
-      // signed-in employee can technically read a poll document they were
-      // NOT selected for, since `getPollsForEmployee` filters client-side
-      // over an unfiltered listener. This does not leak anyone's vote.
+      // Only participants, managers, and approved observers may read polls.
       allow read: if isActiveUser() &&
         (isManager() || isDesigner() ||
          resource.data.participantUids.hasAny([request.auth.uid]));
@@ -896,12 +882,15 @@ service cloud.firestore {
     //      edit/delete it afterward, satisfying the "permanent record"
     //      requirement structurally, not just by convention. ----
     match /poll_reports/{pollId} {
-      allow read: if isActiveUser() &&
-        (isManager() || isDesigner() ||
-         get(/databases/$(database)/documents/polls/$(pollId)).data.participantUids.hasAny([request.auth.uid]));
+      allow read: if isActiveUser() && (isManager() || isDesigner());
 
       allow create: if isActiveUser() &&
         request.resource.data.pollId == pollId &&
+        get(/databases/$(database)/documents/polls/$(pollId)).data.status == 'active' &&
+        getAfter(/databases/$(database)/documents/polls/$(pollId)).data.status == 'ended' &&
+        getAfter(/databases/$(database)/documents/polls/$(pollId)).data.reportGenerated == true &&
+        (isManager() ||
+         get(/databases/$(database)/documents/polls/$(pollId)).data.participantUids.hasAny([request.auth.uid])) &&
         !exists(/databases/$(database)/documents/poll_reports/$(pollId));
 
       // The ONLY legitimate post-creation change: the manager's tie-break
@@ -918,16 +907,7 @@ service cloud.firestore {
     // ---- notifications (NEW system — see notification_model.dart doc
     //      comment for why this did not exist prior to the Poll feature)
     match /notifications/{notificationId} {
-      // Same unfiltered-listen + client-side-filter pattern as
-      // tasks/messages/polls above. RESIDUAL LIMITATION (flagged,
-      // consistent with the rest of this file): any signed-in user can
-      // technically read another user's notification documents, since a
-      // per-document `recipientUid == request.auth.uid` read filter would
-      // break the unfiltered `.snapshots()` listener this app's
-      // architecture relies on everywhere (see class-level doc comment,
-      // "queries are all-or-nothing"). No collection in this app achieves
-      // true per-user read isolation under this architecture; this is not
-      // a newly-introduced weakness, it matches the existing baseline.
+      // Recipient-scoped client queries match this rule.
       allow read: if isActiveUser() &&
         (isManager() || isDesigner() || resource.data.recipientUid == request.auth.uid);
 
