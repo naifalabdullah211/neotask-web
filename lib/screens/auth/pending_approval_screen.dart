@@ -155,8 +155,10 @@ class PendingApprovalScreen extends StatelessWidget {
                                 if (current.currentUser?.accountStatus ==
                                     AccountStatus.pendingApproval) {
                                   ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(content: Text(current.authError ??
-                                      (english ? 'Still waiting for approval.' : 'الطلب ما زال بانتظار الموافقة.')),
+                                    SnackBar(
+                                      content: Text(current.authError ??
+                                        (english ? 'Still waiting for approval.' : 'الطلب ما زال بانتظار الموافقة.')),
+                                    ),
                                   );
                                 }
                               },
