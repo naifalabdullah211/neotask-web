@@ -14,7 +14,7 @@
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
   <link rel="icon" type="image/png" href="favicon.png">
   <link rel="preload" as="image" href="assets/assets/images/neotask_brand_full.png?v=20260801-7">
-  <link rel="preload" as="image" href="assets/assets/images/login_bg.jpg?v=20260924-1">
+  <link rel="preload" as="image" href="assets/assets/images/login_bg.jpg?v=20261205-1">
   <link rel="preload" as="font" type="font/woff2" crossorigin href="assets/assets/fonts/ThmanyahSans-Regular.woff2">
   <link rel="preload" as="font" type="font/woff2" crossorigin href="assets/assets/fonts/ThmanyahSans-Bold.woff2">
 
@@ -210,7 +210,7 @@
       background:
         radial-gradient(circle at 0% 100%, rgba(51, 214, 166, .28) 0%, rgba(51, 214, 166, 0) 50%),
         linear-gradient(145deg, rgba(15, 37, 71, .78) 0%, rgba(27, 58, 107, .68) 100%),
-        url("assets/assets/images/login_bg.jpg?v=20260924-1") center / cover no-repeat;
+        url("assets/assets/images/login_bg.jpg?v=20261205-1") right center / cover no-repeat;
       direction: rtl;
       text-align: center;
     }
@@ -275,6 +275,8 @@
       .boot-brand-copy p { font-size: 13px; }
       .boot-form-side {
         grid-row: 2;
+        position: relative;
+        z-index: 1;
         place-items: start center;
         padding: 0 18px 30px;
       }
@@ -322,7 +324,7 @@
             <button id="boot-submit" class="boot-action" type="submit"><span class="spinner"></span><span id="boot-message">تسجيل الدخول</span></button>
             <p id="boot-error" class="boot-error" role="alert"></p>
           </form>
-          <p class="boot-secure">بياناتك آمنة ومشفرة بالكامل</p>
+          <p class="boot-secure">مساحة عمل لفريقك</p>
           <button id="boot-retry" type="button">إعادة المحاولة</button>
         </section>
       </main>
@@ -360,7 +362,7 @@
         '.boot-subtitle': ['سجّل الدخول للوصول إلى مساحة عملك', 'Sign in to access your workspace'],
         'label[for="boot-employee-number"]': ['الرقم الوظيفي', 'Employee ID'],
         'label[for="boot-password"]': ['الرقم السري', 'Password'],
-        '.boot-secure': ['بياناتك آمنة ومشفرة بالكامل', 'Your data is secure and fully encrypted'],
+        '.boot-secure': ['مساحة عمل لفريقك', 'A workspace for your team'],
         '.boot-brand-copy h1': ['مساحة عمل واحدة\nلإنجـــاز اوضح', 'One workspace.\nClearer execution.'],
         '.boot-brand-copy p': [
           'نظم مهامك\nتابع فريقك\nو أنجز مهامك اليومية من اي مكان',
