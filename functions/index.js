@@ -24,12 +24,9 @@ const {
 admin.initializeApp();
 
 const db = admin.firestore();
-const FULL_ACCESS_EMPLOYEE_NUMBER = "400161";
-
 function hasManagerAccess(user) {
   return Boolean(user) && user.accountStatus === "active" &&
-    (user.role === "manager" ||
-     String(user.employeeNumber || "").trim() === FULL_ACCESS_EMPLOYEE_NUMBER);
+    user.role === "manager";
 }
 
 async function requireActiveManager(auth) {
@@ -210,7 +207,7 @@ exports.bulkImportEmployees = onCall(async (request) => {
       const email = `${compact}@neotask.local`;
       authUser = await admin.auth().createUser({email, password});
       const now = new Date().toISOString();
-      await db.collection("users").doc(authUser.uid).set({
+      const profile = {
         uid: authUser.uid,
         name,
         email,
@@ -224,7 +221,18 @@ exports.bulkImportEmployees = onCall(async (request) => {
         soundTasksEnabled: true,
         remindersEnabled: true,
         weeklyCapacityHours: 40,
+      };
+      const batch = db.batch();
+      batch.set(db.collection("users").doc(authUser.uid), profile);
+      batch.set(db.collection("user_directory").doc(authUser.uid), {
+        uid: profile.uid,
+        name: profile.name,
+        employeeNumber: profile.employeeNumber,
+        role: profile.role,
+        accountStatus: profile.accountStatus,
+        remindersEnabled: profile.remindersEnabled,
       });
+      await batch.commit();
       results.push({index, success: true, uid: authUser.uid});
     } catch (error) {
       if (authUser) {

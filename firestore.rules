@@ -3,36 +3,11 @@ rules_version = '2';
 // =============================================================================
 // NeoTask — Firestore Security Rules
 // =============================================================================
-// Replaces the previous `allow read, write: if true;` (fully public,
-// unauthenticated read/write to every document in the database).
-//
-// ARCHITECTURAL CONSTRAINT (see firestore_service.dart): most collections
-// are read via UNFILTERED `.collection(x).snapshots()` listeners (no
-// `.where()`), with role/ownership filtering done client-side in Dart
-// memory. Per official Firestore docs, "rules are not filters — queries are
-// all-or-nothing": a `list`/read rule that conditions on a per-document
-// field (e.g. `resource.data.assignedTo == request.auth.uid`) would make
-// these unfiltered queries FAIL ENTIRELY, not just narrow their results.
-// Reference: https://firebase.google.com/docs/firestore/security/rules-query
-//
-// Therefore this ruleset uses:
-//   READ:  `request.auth != null` (any signed-in account of THIS
-//          deployment) for the collections that are read via unfiltered
-//          listeners. This is the core fix for the reported vulnerability —
-//          previously ANYONE on the public internet, with no account at
-//          all, could read/write everything.
-//   WRITE: strict, per-field, per-role validation — writes are always
-//          single-document operations and are NOT subject to the
-//          "queries are all-or-nothing" limitation above, so real
-//          role-based/ownership enforcement IS applied here.
-//
-// RESIDUAL LIMITATION (flagged, not silently glossed over): this does NOT
-// give employee-vs-employee read isolation (e.g. employee A can technically
-// still read employee B's tasks/messages once signed in, because the
-// client's unfiltered-listen architecture requires a uniform read gate).
-// Closing that fully would require either (a) refactoring every screen to
-// use `.where()`-scoped queries matching per-role rules, or (b) moving reads
-// behind a Cloud Functions callable API. Out of scope for this pass.
+// Employee listeners use scoped queries that match these ownership and
+// participation rules. Managers and approved read-only observers retain
+// team-wide visibility. The team directory, knowledge centre, goals and
+// criteria are intentionally shared with active users. Uploaded file URLs
+// have their own delivery settings and are not protected by these rules.
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -44,18 +19,23 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    function isActiveUser() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'active';
+    }
+
     // `get()` inside rules bypasses security rules for the read it performs
     // (this is documented, standard Firestore behavior) — safe to use here
     // even though a plain employee cannot otherwise read arbitrary fields
     // of another user's profile via a client query.
-    // Full manager authority belongs to the primary manager account and to
-    // the owner's operational account 400161. The latter keeps its original
-    // user role/uid so every write remains attributable in audit history.
+    // Manager authority is granted by the protected role, never by an
+    // employee number supplied in a client-writable registration profile.
     function isManager() {
       let user = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
       return isSignedIn() &&
         user.accountStatus == 'active' &&
-        (user.role == 'manager' || user.employeeNumber == '400161');
+        user.role == 'manager';
     }
 
     // `designer` — read-only observer role (see UserRole.designer doc
@@ -69,9 +49,22 @@ service cloud.firestore {
     // designer account can never be its own author/assignee there.
     function isDesigner() {
       let user = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
-      return isSignedIn() &&
-        user.role == 'designer' &&
-        user.employeeNumber != '400161';
+      return isActiveUser() && user.role == 'designer';
+    }
+
+    function canReadTask(data) {
+      return isActiveUser() &&
+        (isManager() || isDesigner() ||
+         data.assignedTo == request.auth.uid ||
+         (data.get('reassignRequestedTo', null) == request.auth.uid &&
+          data.get('reassignRequestedStatus', null) == 'awaitingNewEmployee'));
+    }
+
+    function canReadTaskById(taskId) {
+      return isActiveUser() &&
+        (isManager() || isDesigner() ||
+         (exists(/databases/$(database)/documents/tasks/$(taskId)) &&
+          canReadTask(get(/databases/$(database)/documents/tasks/$(taskId)).data)));
     }
 
     // Spark-plan manager bootstrap capability. The plaintext key never
@@ -128,33 +121,24 @@ service cloud.firestore {
 
     // ---- users ----
     match /users/{uid} {
-      allow read: if isSignedIn();
+      allow get: if isOwner(uid) || (isActiveUser() && (isManager() || isDesigner()));
+      allow list: if isActiveUser() && (isManager() || isDesigner());
 
       // First-manager bootstrap is a client transaction on the Spark plan,
       // but validManagerBootstrap() binds it to the hidden one-time digest,
       // manager lock creation, and digest consumption in the same request.
-      // The remaining client creation path is employee self-registration via
-      // invite — the invite-token
-      //      validity itself is enforced by the `invitations` update rule
-      //      below (same transaction, same request.auth).
-      //      RESIDUAL LIMITATION (flagged, NOT fixed in this pass): unlike
-      //      the manager path above, this branch does NOT cross-check via
-      //      getAfter() that a real invitations/{id} doc was atomically
-      //      transitioned to status=used/usedByUid=uid in the same write.
-      //      The invitations query in consumeInviteAndRegister() looks up
-      //      the invite doc by a `where('token', ...)` query, so its
-      //      document ID is not known to this rule without a client-side
-      //      data-model change (e.g. passing inviteId as a field). Impact
-      //      is bounded: this only lets a signed-in user reach
-      //      accountStatus='pendingApproval' without a real invite link —
-      //      it does NOT grant elevated role or bypass manager approval —
-      //      but it is a real, unaddressed gap in the "invite-only
-      //      registration" design and must be explicitly acknowledged.
+      // Self-registration must atomically consume the invitation supplied
+      // by the new account; pending accounts cannot create a profile alone.
       allow create: if validManagerBootstrap(uid) ||
         (isOwner(uid) &&
          request.resource.data.uid == uid &&
          request.resource.data.role == 'employee' &&
-         request.resource.data.accountStatus == 'pendingApproval')
+         request.resource.data.accountStatus == 'pendingApproval' &&
+         request.resource.data.invitationToken is string &&
+         exists(/databases/$(database)/documents/invitations/$(request.resource.data.invitationToken)) &&
+         get(/databases/$(database)/documents/invitations/$(request.resource.data.invitationToken)).data.status == 'pending' &&
+         getAfter(/databases/$(database)/documents/invitations/$(request.resource.data.invitationToken)).data.status == 'used' &&
+         getAfter(/databases/$(database)/documents/invitations/$(request.resource.data.invitationToken)).data.usedByUid == uid)
         ||
         (isManager() &&
          request.resource.data.uid == uid &&
@@ -173,7 +157,9 @@ service cloud.firestore {
       //      owner's Cloudinary-hosted profile photo only.
       allow update: if (isManager() &&
         request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['accountStatus', 'approvedBy', 'approvedAt', 'weeklyCapacityHours']) &&
+          .hasOnly(['accountStatus', 'approvedBy', 'approvedAt', 'weeklyCapacityHours', 'invitationToken']) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['invitationToken']) ||
+         !request.resource.data.keys().hasAny(['invitationToken'])) &&
         (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['weeklyCapacityHours']) ||
          (request.resource.data.weeklyCapacityHours is number &&
           request.resource.data.weeklyCapacityHours > 0 &&
@@ -191,6 +177,11 @@ service cloud.firestore {
          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['profilePhotoUrl']) ||
           (request.resource.data.profilePhotoUrl is string &&
            request.resource.data.profilePhotoUrl.matches('https://res[.]cloudinary[.]com/unofnu8o/.*')))) ||
+        (isOwner(uid) &&
+         resource.data.keys().hasAny(['invitationToken']) &&
+         !request.resource.data.keys().hasAny(['invitationToken']) &&
+         request.resource.data.diff(resource.data).affectedKeys()
+           .hasOnly(['invitationToken'])) ||
         // After a successful one-time bootstrap, the manager may remove only
         // the consumed proof field from their own profile.
         (isOwner(uid) &&
@@ -203,9 +194,33 @@ service cloud.firestore {
       allow delete: if false; // soft-delete only, via accountStatus field
     }
 
+    // Minimal directory fields used for assigning work and sending messages.
+    // Compare against the profile after the whole batch/transaction so a
+    // client cannot impersonate a colleague, expose private fields, or publish
+    // a pending/deleted/observer account in the directory.
+    match /user_directory/{uid} {
+      function validDirectoryEntry() {
+        let profile = getAfter(/databases/$(database)/documents/users/$(uid)).data;
+        let entry = request.resource.data;
+        return entry.keys().hasAll(['uid', 'name', 'employeeNumber', 'role', 'accountStatus', 'remindersEnabled']) &&
+          entry.keys().hasOnly(['uid', 'name', 'employeeNumber', 'role', 'accountStatus', 'remindersEnabled', 'profilePhotoUrl']) &&
+          profile.uid == uid && entry.uid == uid &&
+          profile.accountStatus == 'active' && profile.role != 'designer' &&
+          entry.name == profile.get('name', '') &&
+          entry.employeeNumber == profile.get('employeeNumber', '') &&
+          entry.role == profile.role && entry.accountStatus == profile.accountStatus &&
+          entry.remindersEnabled == profile.get('remindersEnabled', true) &&
+          entry.get('profilePhotoUrl', null) == profile.get('profilePhotoUrl', null);
+      }
+      allow read: if isActiveUser();
+      allow create, update: if validDirectoryEntry() &&
+        (isManager() || (isOwner(uid) && isActiveUser() && !isDesigner()) || validManagerBootstrap(uid));
+      allow delete: if isManager() || (isOwner(uid) && isActiveUser());
+    }
+
     // ---- tasks ----
     match /tasks/{taskId} {
-      allow read: if isSignedIn();
+      allow read: if canReadTask(resource.data);
 
       allow create: if isManager() &&
         request.resource.data.assignedBy == request.auth.uid;
@@ -243,7 +258,7 @@ service cloud.firestore {
       //       and only to their OWN uid, and only when the task was
       //       already sitting in 'awaitingNewEmployee' addressed to them.
       allow update: if isManager() ||
-        (isSignedIn() &&
+        (isActiveUser() &&
          resource.data.assignedTo == request.auth.uid &&
          request.resource.data.assignedTo == resource.data.assignedTo &&
          request.resource.data.assignedBy == resource.data.assignedBy &&
@@ -265,7 +280,7 @@ service cloud.firestore {
            (request.resource.data.progressPercent == 0 ||
             request.resource.data.status == 'inProgress' ||
             request.resource.data.status == 'submitted')))) ||
-        (isSignedIn() &&
+        (isActiveUser() &&
          resource.data.assignedTo == request.auth.uid &&
          request.resource.data.assignedTo == resource.data.assignedTo &&
          request.resource.data.assignedBy == resource.data.assignedBy &&
@@ -273,7 +288,7 @@ service cloud.firestore {
          request.resource.data.reassignRequestedBy == request.auth.uid &&
          request.resource.data.diff(resource.data).affectedKeys()
            .hasOnly(['reassignRequestedTo', 'reassignRequestedBy', 'reassignRequestedAt', 'reassignRequestedStatus', 'updatedAt'])) ||
-        (isSignedIn() &&
+        (isActiveUser() &&
          resource.data.reassignRequestedStatus == 'awaitingNewEmployee' &&
          resource.data.reassignRequestedTo == request.auth.uid &&
          request.resource.data.assignedTo == request.auth.uid &&
@@ -292,12 +307,12 @@ service cloud.firestore {
         // transition on exactly one guard field, so no client can ever
         // reset a flag back to null or piggyback an unrelated field
         // change onto this branch.
-        (isSignedIn() &&
+        (isActiveUser() &&
          resource.data.remindedAt == null &&
          request.resource.data.remindedAt != null &&
          request.resource.data.diff(resource.data).affectedKeys()
            .hasOnly(['remindedAt', 'updatedAt'])) ||
-        (isSignedIn() &&
+        (isActiveUser() &&
          resource.data.overdueNotifiedAt == null &&
          request.resource.data.overdueNotifiedAt != null &&
          request.resource.data.diff(resource.data).affectedKeys()
@@ -308,30 +323,25 @@ service cloud.firestore {
 
     // ---- task_history (append-only audit log) ----
     match /task_history/{historyId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && !isDesigner() &&
-        request.resource.data.actorUid == request.auth.uid;
+      allow read: if canReadTaskById(resource.data.taskId);
+      allow create: if isActiveUser() && !isDesigner() &&
+        request.resource.data.actorUid == request.auth.uid &&
+        canReadTaskById(request.resource.data.taskId);
       allow update, delete: if false;
     }
 
     // ---- invitations ----
-    // Read stays PUBLIC and unauthenticated on purpose: an employee
-    // clicking a manager-shared invite link has, by definition, no account
-    // yet, so RegisterViaInviteScreen must be able to validate the token
-    // before any sign-in occurs.
-    //
-    // RESIDUAL LIMITATION (flagged): this means any visitor can list ALL
-    // invitation documents (including already-used ones), not just the one
-    // token they were given — i.e. token enumeration is possible. This is a
-    // real, acknowledged trade-off, not eliminated by this pass. A future
-    // hardening step would move invite validation behind a Cloud Functions
-    // callable (server-side single-token lookup) instead of a public
-    // collection read.
+    // The random invitation token is the document ID. A recipient may get
+    // the specific link they were given, but cannot enumerate the collection.
     match /invitations/{inviteId} {
-      allow read: if true;
+      allow get: if resource.data.status == 'pending' ||
+        (isActiveUser() && (isManager() || isDesigner()));
+      allow list: if isActiveUser() && (isManager() || isDesigner());
 
       allow create: if isManager() &&
-        request.resource.data.createdBy == request.auth.uid;
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.token == inviteId &&
+        inviteId.matches('^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$');
 
       // Consuming an invite: the new employee is ALREADY signed in by the
       // time this write happens (createUserWithEmailAndPassword runs before
@@ -339,10 +349,13 @@ service cloud.firestore {
       // safely require auth. Only a pending -> used transition, only by the
       // uid that is registering, only touching the three burn-related
       // fields.
-      allow update: if isSignedIn() && !isDesigner() &&
+      allow update: if isSignedIn() &&
         resource.data.status == 'pending' &&
         request.resource.data.status == 'used' &&
         request.resource.data.usedByUid == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.invitationToken == inviteId &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'employee' &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'pendingApproval' &&
         request.resource.data.diff(resource.data).affectedKeys()
           .hasOnly(['status', 'usedAt', 'usedByUid']);
 
@@ -351,9 +364,12 @@ service cloud.firestore {
 
     // ---- messages (general DM + per-task chat threads) ----
     match /messages/{messageId} {
-      allow read: if isSignedIn();
+      allow read: if isActiveUser() &&
+        (isManager() || isDesigner() ||
+         resource.data.senderUid == request.auth.uid ||
+         resource.data.recipientUid == request.auth.uid);
 
-      allow create: if isSignedIn() && !isDesigner() &&
+      allow create: if isActiveUser() && !isDesigner() &&
         request.resource.data.senderUid == request.auth.uid;
 
       // Only the recipient can mark a message read, and only the `readAt`
@@ -361,7 +377,7 @@ service cloud.firestore {
       // is never a real recipient (see ChatThreadBody's `readOnly` flag,
       // which already skips calling markConversationRead client-side), but
       // this rule denies it independently at the server layer too (3-no).
-      allow update: if isSignedIn() && !isDesigner() &&
+      allow update: if isActiveUser() && !isDesigner() &&
         resource.data.recipientUid == request.auth.uid &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readAt']);
 
@@ -374,7 +390,7 @@ service cloud.firestore {
     // and write is restricted to the two authenticated participants.
     match /voice_calls/{callId} {
       function isParticipant() {
-        return isSignedIn() &&
+        return isActiveUser() &&
           (resource.data.callerUid == request.auth.uid ||
            resource.data.calleeUid == request.auth.uid);
       }
@@ -382,10 +398,10 @@ service cloud.firestore {
       allow get: if isParticipant();
       // The only collection query in the client is scoped by
       // `calleeUid == request.auth.uid` for incoming calls.
-      allow list: if isSignedIn() &&
+      allow list: if isActiveUser() &&
         resource.data.calleeUid == request.auth.uid;
 
-      allow create: if isSignedIn() && !isDesigner() &&
+      allow create: if isActiveUser() && !isDesigner() &&
         request.resource.data.callId == callId &&
         request.resource.data.callerUid == request.auth.uid &&
         request.resource.data.calleeUid is string &&
@@ -446,20 +462,20 @@ service cloud.firestore {
       allow delete: if false;
 
       match /caller_candidates/{candidateId} {
-        allow read: if isSignedIn() &&
+        allow read: if isActiveUser() &&
           (get(/databases/$(database)/documents/voice_calls/$(callId)).data.callerUid == request.auth.uid ||
            get(/databases/$(database)/documents/voice_calls/$(callId)).data.calleeUid == request.auth.uid);
-        allow create: if isSignedIn() && !isDesigner() &&
+        allow create: if isActiveUser() && !isDesigner() &&
           get(/databases/$(database)/documents/voice_calls/$(callId)).data.callerUid == request.auth.uid &&
           request.resource.data.candidate is string;
         allow update, delete: if false;
       }
 
       match /callee_candidates/{candidateId} {
-        allow read: if isSignedIn() &&
+        allow read: if isActiveUser() &&
           (get(/databases/$(database)/documents/voice_calls/$(callId)).data.callerUid == request.auth.uid ||
            get(/databases/$(database)/documents/voice_calls/$(callId)).data.calleeUid == request.auth.uid);
-        allow create: if isSignedIn() && !isDesigner() &&
+        allow create: if isActiveUser() && !isDesigner() &&
           get(/databases/$(database)/documents/voice_calls/$(callId)).data.calleeUid == request.auth.uid &&
           request.resource.data.candidate is string;
         allow update, delete: if false;
@@ -467,23 +483,30 @@ service cloud.firestore {
     }
 
     // ---- calendar_imports / calendar_settings ----
-    // Per-user data, but read via the same unfiltered-listen pattern as
-    // above — gated on sign-in only. No PII beyond imported event
-    // titles/times and an ICS feed URL the user supplied themselves.
+    // Personal calendar feeds and events are scoped to the account owner.
     match /calendar_imports/{docId} {
-      allow read: if isSignedIn();
-      allow write: if isSignedIn() && !isDesigner();
+      allow read: if isActiveUser() &&
+        (isManager() || isDesigner() || resource.data.userUid == request.auth.uid);
+      allow create: if isActiveUser() && !isDesigner() &&
+        request.resource.data.userUid == request.auth.uid;
+      allow update: if isActiveUser() && !isDesigner() &&
+        resource.data.userUid == request.auth.uid &&
+        request.resource.data.userUid == resource.data.userUid;
+      allow delete: if isActiveUser() && !isDesigner() &&
+        resource.data.userUid == request.auth.uid;
     }
 
     match /calendar_settings/{docId} {
-      allow read: if isSignedIn();
-      allow write: if isSignedIn() && !isDesigner();
+      allow get: if isActiveUser() &&
+        (isManager() || isDesigner() || docId == request.auth.uid);
+      allow list: if isActiveUser() && (isManager() || isDesigner());
+      allow write: if isActiveUser() && !isDesigner() && docId == request.auth.uid;
     }
 
     // ---- managed knowledge centre (pages/files + workflow + audit trail) ----
     match /documents/{docId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && !isDesigner() &&
+      allow read: if isActiveUser();
+      allow create: if isActiveUser() && !isDesigner() &&
         request.resource.data.documentId == docId &&
         request.resource.data.uploadedBy == request.auth.uid &&
         request.resource.data.ownerUid == request.auth.uid &&
@@ -491,7 +514,7 @@ service cloud.firestore {
         request.resource.data.status == 'draft' &&
         request.resource.data.version == 1;
       // The owner authors revisions; the manager owns approval/archive.
-      allow update: if isSignedIn() && !isDesigner() &&
+      allow update: if isActiveUser() && !isDesigner() &&
         (isManager() ||
          ((resource.data.uploadedBy == request.auth.uid ||
            resource.data.ownerUid == request.auth.uid) &&
@@ -514,13 +537,13 @@ service cloud.firestore {
             'approvedBy', 'approvedByName', 'reviewReminderSentAt',
             'reviewReminderForDate', 'linkedTaskIds'
           ])));
-      allow delete: if isSignedIn() && !isDesigner() &&
+      allow delete: if isActiveUser() && !isDesigner() &&
         (isManager() || resource.data.uploadedBy == request.auth.uid ||
          resource.data.ownerUid == request.auth.uid);
 
       match /versions/{revisionId} {
-        allow read: if isSignedIn();
-        allow create: if isSignedIn() && !isDesigner() &&
+        allow read: if isActiveUser();
+        allow create: if isActiveUser() && !isDesigner() &&
           request.resource.data.documentId == docId &&
           request.resource.data.changedByUid == request.auth.uid &&
           request.resource.data.version ==
@@ -529,18 +552,18 @@ service cloud.firestore {
            getAfter(/databases/$(database)/documents/documents/$(docId)).data.ownerUid == request.auth.uid ||
            getAfter(/databases/$(database)/documents/documents/$(docId)).data.uploadedBy == request.auth.uid);
         allow update: if false;
-        allow delete: if isSignedIn() && !isDesigner() &&
+        allow delete: if isActiveUser() && !isDesigner() &&
           (isManager() ||
            get(/databases/$(database)/documents/documents/$(docId)).data.ownerUid == request.auth.uid ||
            get(/databases/$(database)/documents/documents/$(docId)).data.uploadedBy == request.auth.uid);
       }
 
       match /comments/{commentId} {
-        allow read: if isSignedIn();
-        allow create: if isSignedIn() && !isDesigner() &&
+        allow read: if isActiveUser();
+        allow create: if isActiveUser() && !isDesigner() &&
           request.resource.data.authorUid == request.auth.uid;
         allow update: if false;
-        allow delete: if isSignedIn() && !isDesigner() &&
+        allow delete: if isActiveUser() && !isDesigner() &&
           (resource.data.authorUid == request.auth.uid || isManager() ||
            get(/databases/$(database)/documents/documents/$(docId)).data.ownerUid == request.auth.uid ||
            get(/databases/$(database)/documents/documents/$(docId)).data.uploadedBy == request.auth.uid);
@@ -549,11 +572,14 @@ service cloud.firestore {
 
     // ---- meetings (schedule only, no live call integration) ----
     match /meetings/{docId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && !isDesigner() &&
+      allow read: if isActiveUser() &&
+        (isManager() || isDesigner() ||
+         resource.data.createdBy == request.auth.uid ||
+         resource.data.participantUids.hasAny([request.auth.uid]));
+      allow create: if isActiveUser() && !isDesigner() &&
         request.resource.data.meetingId == docId &&
         request.resource.data.createdBy == request.auth.uid;
-      allow update: if isSignedIn() && !isDesigner() &&
+      allow update: if isActiveUser() && !isDesigner() &&
         (isManager() ||
          (resource.data.createdBy == request.auth.uid &&
           request.resource.data.meetingId == resource.data.meetingId &&
@@ -565,26 +591,28 @@ service cloud.firestore {
             'participantUids', 'agendaItems', 'minutes', 'decisions',
             'status', 'updatedAt'
           ])));
-      allow delete: if isSignedIn() && !isDesigner() &&
+      allow delete: if isActiveUser() && !isDesigner() &&
         (resource.data.createdBy == request.auth.uid || isManager());
     }
 
     // ---- contacts ----
     match /contacts/{docId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && !isDesigner() &&
+      allow read: if isActiveUser() &&
+        (isManager() || isDesigner() || resource.data.createdBy == request.auth.uid);
+      allow create: if isActiveUser() && !isDesigner() &&
         request.resource.data.createdBy == request.auth.uid;
-      allow update, delete: if isSignedIn() && !isDesigner() &&
+      allow update, delete: if isActiveUser() && !isDesigner() &&
         (resource.data.createdBy == request.auth.uid || isManager());
     }
 
     // ---- favorites (per-user starred tasks; docId is deterministic
     //      "{userUid}_{taskId}" — see FirestoreService.favoriteIdFor) ----
     match /favorites/{docId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && !isDesigner() &&
+      allow read: if isActiveUser() &&
+        (isManager() || isDesigner() || resource.data.userUid == request.auth.uid);
+      allow create: if isActiveUser() && !isDesigner() &&
         request.resource.data.userUid == request.auth.uid;
-      allow delete: if isSignedIn() && !isDesigner() &&
+      allow delete: if isActiveUser() && !isDesigner() &&
         resource.data.userUid == request.auth.uid;
       allow update: if false;
     }
@@ -623,11 +651,11 @@ service cloud.firestore {
     // ops via a known goalId, never collection-group queries, so the
     // nested match's create/update/delete rules below remain sufficient.
     match /{path=**}/criteria/{criterionId} {
-      allow read: if isSignedIn();
+      allow read: if isActiveUser();
     }
 
     match /goals/{goalId} {
-      allow read: if isSignedIn();
+      allow read: if isActiveUser();
       allow create: if isManager() &&
         request.resource.data.createdBy == request.auth.uid;
 
@@ -643,14 +671,14 @@ service cloud.firestore {
       // tasks/polls "unfiltered listen + client-side filter" limitation
       // documented elsewhere in this file).
       allow update: if isManager() ||
-        (isSignedIn() &&
+        (isActiveUser() &&
          request.resource.data.diff(resource.data).affectedKeys()
            .hasOnly(['comments', 'updatedAt']));
 
       allow delete: if isManager();
 
       match /criteria/{criterionId} {
-        allow read: if isSignedIn();
+        allow read: if isActiveUser();
 
         allow create: if isManager() &&
           request.resource.data.assignedBy == request.auth.uid;
@@ -668,7 +696,7 @@ service cloud.firestore {
         // top-level document) to confirm the ONLY map key that changed
         // is the writer's own uid.
         allow update: if isManager() ||
-          (isSignedIn() &&
+          (isActiveUser() &&
            resource.data.assignees.hasAny([request.auth.uid]) &&
            request.resource.data.assignees == resource.data.assignees &&
            request.resource.data.assignedBy == resource.data.assignedBy &&
@@ -686,11 +714,11 @@ service cloud.firestore {
           // Any signed-in user who is either the manager or a listed
           // assignee on the parent criterion may read/write the chat.
           // Messages are append-only (no edit/delete of prior messages).
-          allow read: if isSignedIn() &&
+          allow read: if isActiveUser() &&
             (isManager() ||
              get(/databases/$(database)/documents/goals/$(goalId)/criteria/$(criterionId))
                .data.assignees.hasAny([request.auth.uid]));
-          allow create: if isSignedIn() &&
+          allow create: if isActiveUser() &&
             request.resource.data.senderId == request.auth.uid &&
             (isManager() ||
              get(/databases/$(database)/documents/goals/$(goalId)/criteria/$(criterionId))
@@ -710,16 +738,10 @@ service cloud.firestore {
     //      server-time guarantees below are the closest achievable
     //      substitute using Firestore rules + transactions alone. ----
     match /polls/{pollId} {
-      // Same unfiltered-listen + client-side-filter architecture as
-      // tasks/messages above (see class-level doc comment): the poll
-      // DOCUMENT ITSELF (title/description/dates/status/aggregate counts)
-      // carries no secret content — only the per-employee VOTE (below) is
-      // secrecy-sensitive. RESIDUAL LIMITATION (flagged, consistent with
-      // the existing tasks/messages limitation documented above): any
-      // signed-in employee can technically read a poll document they were
-      // NOT selected for, since `getPollsForEmployee` filters client-side
-      // over an unfiltered listener. This does not leak anyone's vote.
-      allow read: if isSignedIn();
+      // Only participants, managers, and approved observers may read polls.
+      allow read: if isActiveUser() &&
+        (isManager() || isDesigner() ||
+         resource.data.participantUids.hasAny([request.auth.uid]));
 
       // Manager-only creation. `deadline`/`startDateTime` MUST be genuine
       // Firestore Timestamps (not strings) — this is what makes the
@@ -788,7 +810,7 @@ service cloud.firestore {
          request.resource.data.status == 'cancelled' &&
          request.resource.data.diff(resource.data).affectedKeys()
            .hasOnly(['status', 'cancelledBy', 'cancelledAt'])) ||
-        (isSignedIn() &&
+        (isActiveUser() &&
          resource.data.status == 'active' &&
          request.resource.data.status == 'ended' &&
          request.time >= resource.data.deadline &&
@@ -822,7 +844,7 @@ service cloud.firestore {
         // own vote document; the poll's manager may read every vote (used
         // by the manager's live per-employee status view, requirement
         // #2, and the permanent report, requirement #6).
-        allow read: if isSignedIn() &&
+        allow read: if isActiveUser() &&
           (isDesigner() ||
            employeeUid == request.auth.uid ||
            isManager());
@@ -838,7 +860,7 @@ service cloud.firestore {
         // Only "eligible employees" (the poll's participantUids) may
         // vote — enforces the role-based permission requirement (§8:
         // "employees may vote only while active").
-        allow create, update: if isSignedIn() &&
+        allow create, update: if isActiveUser() &&
           employeeUid == request.auth.uid &&
           request.resource.data.employeeUid == request.auth.uid &&
           get(/databases/$(database)/documents/polls/$(pollId)).data.status == 'active' &&
@@ -860,10 +882,15 @@ service cloud.firestore {
     //      edit/delete it afterward, satisfying the "permanent record"
     //      requirement structurally, not just by convention. ----
     match /poll_reports/{pollId} {
-      allow read: if isSignedIn();
+      allow read: if isActiveUser() && (isManager() || isDesigner());
 
-      allow create: if isSignedIn() &&
+      allow create: if isActiveUser() &&
         request.resource.data.pollId == pollId &&
+        get(/databases/$(database)/documents/polls/$(pollId)).data.status == 'active' &&
+        getAfter(/databases/$(database)/documents/polls/$(pollId)).data.status == 'ended' &&
+        getAfter(/databases/$(database)/documents/polls/$(pollId)).data.reportGenerated == true &&
+        (isManager() ||
+         get(/databases/$(database)/documents/polls/$(pollId)).data.participantUids.hasAny([request.auth.uid])) &&
         !exists(/databases/$(database)/documents/poll_reports/$(pollId));
 
       // The ONLY legitimate post-creation change: the manager's tie-break
@@ -880,17 +907,9 @@ service cloud.firestore {
     // ---- notifications (NEW system — see notification_model.dart doc
     //      comment for why this did not exist prior to the Poll feature)
     match /notifications/{notificationId} {
-      // Same unfiltered-listen + client-side-filter pattern as
-      // tasks/messages/polls above. RESIDUAL LIMITATION (flagged,
-      // consistent with the rest of this file): any signed-in user can
-      // technically read another user's notification documents, since a
-      // per-document `recipientUid == request.auth.uid` read filter would
-      // break the unfiltered `.snapshots()` listener this app's
-      // architecture relies on everywhere (see class-level doc comment,
-      // "queries are all-or-nothing"). No collection in this app achieves
-      // true per-user read isolation under this architecture; this is not
-      // a newly-introduced weakness, it matches the existing baseline.
-      allow read: if isSignedIn();
+      // Recipient-scoped client queries match this rule.
+      allow read: if isActiveUser() &&
+        (isManager() || isDesigner() || resource.data.recipientUid == request.auth.uid);
 
       // Any signed-in client may create a notification for ANY
       // recipientUid — REQUIRED by this feature's own architecture: the
@@ -901,10 +920,10 @@ service cloud.firestore {
       // this centrally — see poll_model.dart doc comment). This is a
       // genuine, deliberate trust concession specific to this
       // no-backend architecture, not an oversight.
-      allow create: if isSignedIn() && !isDesigner();
+      allow create: if isActiveUser() && !isDesigner();
 
       // Only the recipient may mark their own notification read.
-      allow update: if isSignedIn() &&
+      allow update: if isActiveUser() &&
         resource.data.recipientUid == request.auth.uid &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readAt']);
 

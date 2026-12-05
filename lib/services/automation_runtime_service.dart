@@ -196,7 +196,7 @@ class AutomationRuntimeService {
             .get();
         for (final userDoc in users.docs) {
           final user = userDoc.data();
-          if (user['role'] == 'manager' || user['employeeNumber'] == '400161') {
+          if (user['role'] == 'manager') {
             recipients.add(userDoc.id);
           }
         }
