@@ -374,7 +374,7 @@ class AppI18n {
     'تسجيل الدخول': 'Sign in',
     'أدخل الرقم الوظيفي': 'Enter your employee ID',
     'أدخل الرقم السري': 'Enter your password',
-    'بياناتك آمنة ومشفرة بالكامل': 'Your data is secure and fully encrypted',
+    'مساحة عمل لفريقك': 'A workspace for your team',
     'كل أعمالك تبدأ من هنا': 'All your work starts here',
     'الموظفون الجدد يسجّلون عبر رابط الدعوة المُرسل من المدير':
         'New employees register using the invitation link sent by the manager',

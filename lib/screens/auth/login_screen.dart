@@ -341,7 +341,7 @@ class _IdentityPanel extends StatelessWidget {
           Image.asset(
             'assets/images/login_bg.jpg',
             fit: BoxFit.cover,
-            alignment: Alignment.center,
+            alignment: Alignment.centerRight,
           ),
           const DecoratedBox(
             decoration: BoxDecoration(
@@ -490,7 +490,7 @@ class _LoginCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 14),
                 const Text(
-                  'بياناتك آمنة ومشفرة بالكامل',
+                  'مساحة عمل لفريقك',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     color: AppColors.textSecondary,
