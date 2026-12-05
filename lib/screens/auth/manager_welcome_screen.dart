@@ -83,7 +83,7 @@ class _ManagerWelcomeScreenState extends State<ManagerWelcomeScreen>
           return Stack(
             fit: StackFit.expand,
             children: [
-              _PortraitBackground(isCompact: isCompact),
+              _WelcomeBackground(isCompact: isCompact),
               SafeArea(
                 child: FadeTransition(
                   opacity: _fade,
@@ -109,8 +109,8 @@ class _ManagerWelcomeScreenState extends State<ManagerWelcomeScreen>
   }
 }
 
-class _PortraitBackground extends StatelessWidget {
-  const _PortraitBackground({required this.isCompact});
+class _WelcomeBackground extends StatelessWidget {
+  const _WelcomeBackground({required this.isCompact});
 
   final bool isCompact;
 
@@ -120,7 +120,7 @@ class _PortraitBackground extends StatelessWidget {
       fit: StackFit.expand,
       children: [
         Image.asset(
-          'assets/images/manager_welcome_bg.png',
+          'assets/images/login_bg.jpg',
           fit: BoxFit.cover,
           alignment: isCompact
               ? const Alignment(0.45, -1)
@@ -275,7 +275,7 @@ class _WelcomeCopy extends StatelessWidget {
             const SizedBox(height: 24),
           ],
           Text(
-            'دكتور محمد الخلاوي',
+            'مرحبًا بك',
             textAlign: TextAlign.center,
             style: TextStyle(
               fontFamily: _font,
