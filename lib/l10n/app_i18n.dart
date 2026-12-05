@@ -394,6 +394,7 @@ class AppI18n {
         'After submission, your account will await manager approval.',
     'رابط الدعوة غير صالح': 'Invalid invitation link',
     'ابدأ الآن على بركة الله': 'Start now',
+    'مرحبًا بك': 'Welcome',
     'مرحبًا بكم في تجربة عمل أكثر وضوحًا':
         'Welcome to a clearer way of working',
     'تظهر هذه الصفحة مرة واحدة عند أول تسجيل دخول':

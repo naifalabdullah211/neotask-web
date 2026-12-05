@@ -314,7 +314,7 @@ class _NarrowLayout extends StatelessWidget {
 }
 
 /// NeoTask identity surface used by the right desktop panel and the
-/// responsive mobile header. The supplied building photo stays visible under
+/// responsive mobile header. The workspace image stays visible under
 /// a navy readability wash, while the radial layer keeps the mint accent
 /// confined to one corner.
 class _IdentityPanel extends StatelessWidget {
@@ -349,9 +349,9 @@ class _IdentityPanel extends StatelessWidget {
                 begin: Alignment.topRight,
                 end: Alignment.bottomLeft,
                 colors: [
-                  Color(0xD90F2547),
-                  Color(0xC91B3A6B),
-                  Color(0xB80F2547),
+                  Color(0xB30F2547),
+                  Color(0xB31B3A6B),
+                  Color(0xB30F2547),
                 ],
                 stops: [0, 0.58, 1],
               ),
