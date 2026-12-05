@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import '../models/user_model.dart';
 import '../models/task_model.dart';
 import '../models/invitation_model.dart';
@@ -129,6 +130,89 @@ class FirestoreService {
   static bool _publicInitialized = false;
   static bool _authInitialized = false;
   static final List<StreamSubscription> _authSubscriptions = [];
+  static final Map<String, StreamSubscription> _taskHistorySubscriptions = {};
+  static final Map<String, List<TaskHistoryEntry>> _taskHistoryParts = {};
+
+  /// Combines independently authorized queries without exposing unrelated
+  /// documents to the client. Documents appearing in two queries are merged.
+  static void _listenUnion(
+    List<Query<Map<String, dynamic>>> queries,
+    Completer<void> ready,
+    void Function(List<QueryDocumentSnapshot<Map<String, dynamic>>>) onData, {
+    required String label,
+  }) {
+    final parts = List.generate(
+      queries.length,
+      (_) => <String, QueryDocumentSnapshot<Map<String, dynamic>>>{},
+    );
+    final loaded = List<bool>.filled(queries.length, false);
+    void publish() {
+      final merged = <String, QueryDocumentSnapshot<Map<String, dynamic>>>{};
+      for (final part in parts) {
+        merged.addAll(part);
+      }
+      onData(merged.values.toList());
+      if (loaded.every((item) => item) && !ready.isCompleted) ready.complete();
+    }
+
+    for (var index = 0; index < queries.length; index++) {
+      final partIndex = index;
+      _authSubscriptions.add(
+        queries[index].snapshots().listen(
+          (snapshot) {
+            parts[partIndex]
+              ..clear()
+              ..addEntries(snapshot.docs.map((doc) => MapEntry(doc.reference.path, doc)));
+            loaded[partIndex] = true;
+            publish();
+          },
+          onError: (Object error, StackTrace stack) {
+            if (kDebugMode) debugPrint('Firestore $label listener failed: $error');
+            parts[partIndex].clear();
+            loaded[partIndex] = true;
+            publish();
+          },
+        ),
+      );
+    }
+  }
+
+  /// Employees listen only to the history of tasks they can currently see.
+  static void _syncTaskHistory(List<AppTask> tasks) {
+    final allowed = tasks.map((task) => task.taskId).toSet();
+    for (final id in _taskHistorySubscriptions.keys.toList()) {
+      if (!allowed.contains(id)) {
+        unawaited(_taskHistorySubscriptions.remove(id)!.cancel());
+        _taskHistoryParts.remove(id);
+      }
+    }
+    void publish() {
+      _historyCache = _taskHistoryParts.values.expand((part) => part).toList();
+      _tasksChanges.add(null);
+    }
+    for (final id in allowed) {
+      if (_taskHistorySubscriptions.containsKey(id)) continue;
+      _taskHistorySubscriptions[id] = _db
+          .collection('task_history')
+          .where('taskId', isEqualTo: id)
+          .snapshots()
+          .listen(
+            (snapshot) {
+              if (!_taskHistorySubscriptions.containsKey(id)) return;
+              _taskHistoryParts[id] = snapshot.docs
+                  .map((doc) => TaskHistoryEntry.fromMap(doc.data()))
+                  .toList();
+              publish();
+            },
+            onError: (Object error, StackTrace stack) {
+              if (kDebugMode) debugPrint('Firestore task history listener failed: $error');
+              _taskHistoryParts.remove(id);
+              publish();
+            },
+          );
+    }
+    _historyCache = _taskHistoryParts.values.expand((part) => part).toList();
+  }
 
   /// Reads and watches the public manager sentinel without initializing the
   /// invitation listener. This keeps first-run routing fast while retaining
@@ -240,30 +324,10 @@ class FirestoreService {
   /// once at app startup, before FirebaseAuth's session is even checked.
   static Future<void> initPublic() async {
     if (_publicInitialized) return;
-
-    final invitationsDone = Completer<void>();
-
-    _db
-        .collection('invitations')
-        .snapshots()
-        .listen(
-          (snap) {
-            _invitationsCache = snap.docs
-                .map((d) => Invitation.fromMap(d.data()))
-                .toList();
-            if (!invitationsDone.isCompleted) invitationsDone.complete();
-            _invitationsChanges.add(null);
-          },
-          onError: (_) {
-            if (!invitationsDone.isCompleted) invitationsDone.complete();
-          },
-        );
-
-    await Future.wait([
-      initManagerStatus(),
-      invitationsDone.future,
-    ]).timeout(const Duration(seconds: 15), onTimeout: () => []);
-
+    await initManagerStatus().timeout(
+      const Duration(seconds: 15),
+      onTimeout: () {},
+    );
     _publicInitialized = true;
   }
 
@@ -280,7 +344,39 @@ class FirestoreService {
   /// and fresh listeners scoped to the new session.
   static Future<void> initAuthenticated() async {
     if (_authInitialized) return;
+    final authUser = FirebaseAuth.instance.currentUser;
+    if (authUser == null) return;
+    final uid = authUser.uid;
+    final userRef = _db.collection('users').doc(uid);
+    final ownSnapshot = await userRef.get();
+    final ownData = ownSnapshot.data();
+    if (ownData == null) {
+      _usersCache = [];
+      _authInitialized = true;
+      return;
+    }
+    final sessionUser = AppUser.fromMap(ownData);
 
+    // Pending accounts can read their own profile but no team collections.
+    // Signing in again after approval initializes the active session below.
+    if (sessionUser.accountStatus != AccountStatus.active) {
+      final ownReady = Completer<void>();
+      _authSubscriptions.add(userRef.snapshots().listen((snapshot) {
+        final data = snapshot.data();
+        _usersCache = data == null ? [] : [AppUser.fromMap(data)];
+        _usersChanges.add(null);
+        if (!ownReady.isCompleted) ownReady.complete();
+      }, onError: (Object error, StackTrace stack) {
+        if (kDebugMode) debugPrint('Firestore own profile listener failed: $error');
+        if (!ownReady.isCompleted) ownReady.complete();
+      }));
+      await ownReady.future.timeout(const Duration(seconds: 15), onTimeout: () {});
+      _authInitialized = true;
+      return;
+    }
+
+    final privileged = sessionUser.hasManagerAccess ||
+        sessionUser.role == UserRole.designer;
     final usersDone = Completer<void>();
     final tasksDone = Completer<void>();
     final historyDone = Completer<void>();
@@ -295,311 +391,180 @@ class FirestoreService {
     final criteriaDone = Completer<void>();
     final pollsDone = Completer<void>();
     final notificationsDone = Completer<void>();
+    final invitationsDone = Completer<void>();
 
-    _authSubscriptions.add(
-      _db
-          .collection('users')
-          .snapshots()
-          .listen(
-            (snap) {
-              _usersCache = snap.docs
-                  .map((d) => AppUser.fromMap(d.data()))
-                  .toList();
-              if (!usersDone.isCompleted) usersDone.complete();
-              _usersChanges.add(null);
-            },
-            onError: (_) {
-              if (!usersDone.isCompleted) usersDone.complete();
-            },
-          ),
+    _listenUnion([_db.collection('users')], usersDone, (docs) {
+      _usersCache = docs.map((doc) => AppUser.fromMap(doc.data())).toList();
+      _usersChanges.add(null);
+    }, label: 'users');
+
+    final taskCollection = _db.collection('tasks');
+    _listenUnion(
+      privileged
+          ? [taskCollection]
+          : [
+              taskCollection.where('assignedTo', isEqualTo: uid),
+              taskCollection
+                  .where('reassignRequestedTo', isEqualTo: uid)
+                  .where('reassignRequestedStatus', isEqualTo: 'awaitingNewEmployee'),
+            ],
+      tasksDone,
+      (docs) {
+        _tasksCache = docs.map((doc) => AppTask.fromMap(doc.data())).toList();
+        if (!privileged) _syncTaskHistory(_tasksCache);
+        _tasksChanges.add(null);
+      },
+      label: 'tasks',
     );
 
-    _authSubscriptions.add(
-      _db
-          .collection('tasks')
-          .snapshots()
-          .listen(
-            (snap) {
-              _tasksCache = snap.docs
-                  .map((d) => AppTask.fromMap(d.data()))
-                  .toList();
-              if (!tasksDone.isCompleted) tasksDone.complete();
-              _tasksChanges.add(null);
-            },
-            onError: (_) {
-              if (!tasksDone.isCompleted) tasksDone.complete();
-            },
-          ),
+    if (privileged) {
+      _listenUnion([_db.collection('task_history')], historyDone, (docs) {
+        _historyCache = docs.map((doc) => TaskHistoryEntry.fromMap(doc.data())).toList();
+      }, label: 'task history');
+    } else {
+      historyDone.complete();
+    }
+
+    final calendarCollection = _db.collection('calendar_imports');
+    _listenUnion(
+      [privileged ? calendarCollection : calendarCollection.where('userUid', isEqualTo: uid)],
+      calendarDone,
+      (docs) {
+        _calendarRawCache = docs.map((doc) => doc.data()).toList();
+        _calendarChanges.add(null);
+      },
+      label: 'calendar',
     );
 
-    _authSubscriptions.add(
-      _db
-          .collection('task_history')
-          .snapshots()
-          .listen(
-            (snap) {
-              _historyCache = snap.docs
-                  .map((d) => TaskHistoryEntry.fromMap(d.data()))
-                  .toList();
-              if (!historyDone.isCompleted) historyDone.complete();
-            },
-            onError: (_) {
-              if (!historyDone.isCompleted) historyDone.complete();
-            },
-          ),
+    if (privileged) {
+      _listenUnion([_db.collection('calendar_settings')], icsDone, (docs) {
+        _icsUrlCache.clear();
+        for (final doc in docs) {
+          final url = doc.data()['icsUrl'] as String?;
+          if (url != null) _icsUrlCache[doc.id] = url;
+        }
+      }, label: 'calendar settings');
+    } else {
+      _authSubscriptions.add(_db.collection('calendar_settings').doc(uid).snapshots().listen(
+        (snapshot) {
+          _icsUrlCache.remove(uid);
+          final url = snapshot.data()?['icsUrl'] as String?;
+          if (url != null) _icsUrlCache[uid] = url;
+          if (!icsDone.isCompleted) icsDone.complete();
+        },
+        onError: (Object error, StackTrace stack) {
+          if (kDebugMode) debugPrint('Firestore calendar settings listener failed: $error');
+          if (!icsDone.isCompleted) icsDone.complete();
+        },
+      ));
+    }
+
+    final messageCollection = _db.collection('messages');
+    _listenUnion(
+      privileged
+          ? [messageCollection]
+          : [
+              messageCollection.where('senderUid', isEqualTo: uid),
+              messageCollection.where('recipientUid', isEqualTo: uid),
+            ],
+      messagesDone,
+      (docs) {
+        _messagesCache = docs.map((doc) => ChatMessage.fromMap(doc.data())).toList();
+        _messagesChanges.add(null);
+      },
+      label: 'messages',
     );
 
-    _authSubscriptions.add(
-      _db
-          .collection('calendar_imports')
-          .snapshots()
-          .listen(
-            (snap) {
-              _calendarRawCache = snap.docs.map((d) => d.data()).toList();
-              if (!calendarDone.isCompleted) calendarDone.complete();
-              _calendarChanges.add(null);
-            },
-            onError: (_) {
-              if (!calendarDone.isCompleted) calendarDone.complete();
-            },
-          ),
+    _listenUnion([_db.collection('documents')], documentsDone, (docs) {
+      _documentsCache = docs.map((doc) => DocumentItem.fromMap(doc.data())).toList();
+      _documentsChanges.add(null);
+    }, label: 'documents');
+
+    final meetingCollection = _db.collection('meetings');
+    _listenUnion(
+      privileged
+          ? [meetingCollection]
+          : [
+              meetingCollection.where('createdBy', isEqualTo: uid),
+              meetingCollection.where('participantUids', arrayContains: uid),
+            ],
+      meetingsDone,
+      (docs) {
+        _meetingsCache = docs.map((doc) => MeetingItem.fromMap(doc.data())).toList();
+        _meetingsChanges.add(null);
+      },
+      label: 'meetings',
     );
 
-    _authSubscriptions.add(
-      _db
-          .collection('calendar_settings')
-          .snapshots()
-          .listen(
-            (snap) {
-              _icsUrlCache.clear();
-              for (final d in snap.docs) {
-                final url = d.data()['icsUrl'] as String?;
-                if (url != null) _icsUrlCache[d.id] = url;
-              }
-              if (!icsDone.isCompleted) icsDone.complete();
-            },
-            onError: (_) {
-              if (!icsDone.isCompleted) icsDone.complete();
-            },
-          ),
+    final contactCollection = _db.collection('contacts');
+    _listenUnion(
+      [privileged ? contactCollection : contactCollection.where('createdBy', isEqualTo: uid)],
+      contactsDone,
+      (docs) {
+        _contactsCache = docs.map((doc) => ContactItem.fromMap(doc.data())).toList();
+        _contactsChanges.add(null);
+      },
+      label: 'contacts',
     );
 
-    _authSubscriptions.add(
-      _db
-          .collection('messages')
-          .snapshots()
-          .listen(
-            (snap) {
-              _messagesCache = snap.docs
-                  .map((d) => ChatMessage.fromMap(d.data()))
-                  .toList();
-              if (!messagesDone.isCompleted) messagesDone.complete();
-              _messagesChanges.add(null);
-            },
-            onError: (_) {
-              if (!messagesDone.isCompleted) messagesDone.complete();
-            },
-          ),
+    final favoriteCollection = _db.collection('favorites');
+    _listenUnion(
+      [privileged ? favoriteCollection : favoriteCollection.where('userUid', isEqualTo: uid)],
+      favoritesDone,
+      (docs) {
+        _favoritesCache = docs.map((doc) => FavoriteTask.fromMap(doc.data())).toList();
+        _favoritesChanges.add(null);
+      },
+      label: 'favorites',
     );
 
-    _authSubscriptions.add(
-      _db
-          .collection('documents')
-          .snapshots()
-          .listen(
-            (snap) {
-              _documentsCache = snap.docs
-                  .map((d) => DocumentItem.fromMap(d.data()))
-                  .toList();
-              if (!documentsDone.isCompleted) documentsDone.complete();
-              _documentsChanges.add(null);
-            },
-            onError: (_) {
-              if (!documentsDone.isCompleted) documentsDone.complete();
-            },
-          ),
+    _listenUnion([_db.collection('goals')], goalsDone, (docs) {
+      _goalsCache = docs.map((doc) => Goal.fromMap(doc.data())).toList();
+      _goalsChanges.add(null);
+    }, label: 'goals');
+
+    _listenUnion([_db.collectionGroup('criteria')], criteriaDone, (docs) {
+      _criteriaCache = docs.map((doc) => Criterion.fromMap(doc.data())).toList();
+      _criteriaChanges.add(null);
+    }, label: 'criteria');
+
+    final pollCollection = _db.collection('polls');
+    _listenUnion(
+      [privileged ? pollCollection : pollCollection.where('participantUids', arrayContains: uid)],
+      pollsDone,
+      (docs) {
+        _pollsCache = docs.map((doc) => AppPoll.fromMap(doc.data())).toList();
+        _pollsChanges.add(null);
+      },
+      label: 'polls',
     );
 
-    _authSubscriptions.add(
-      _db
-          .collection('meetings')
-          .snapshots()
-          .listen(
-            (snap) {
-              _meetingsCache = snap.docs
-                  .map((d) => MeetingItem.fromMap(d.data()))
-                  .toList();
-              if (!meetingsDone.isCompleted) meetingsDone.complete();
-              _meetingsChanges.add(null);
-            },
-            onError: (_) {
-              if (!meetingsDone.isCompleted) meetingsDone.complete();
-            },
-          ),
+    final notificationCollection = _db.collection('notifications');
+    _listenUnion(
+      [privileged ? notificationCollection : notificationCollection.where('recipientUid', isEqualTo: uid)],
+      notificationsDone,
+      (docs) {
+        _notificationsCache = docs.map((doc) => AppNotification.fromMap(doc.data())).toList();
+        _notificationsChanges.add(null);
+      },
+      label: 'notifications',
     );
 
-    _authSubscriptions.add(
-      _db
-          .collection('contacts')
-          .snapshots()
-          .listen(
-            (snap) {
-              _contactsCache = snap.docs
-                  .map((d) => ContactItem.fromMap(d.data()))
-                  .toList();
-              if (!contactsDone.isCompleted) contactsDone.complete();
-              _contactsChanges.add(null);
-            },
-            onError: (_) {
-              if (!contactsDone.isCompleted) contactsDone.complete();
-            },
-          ),
-    );
-
-    _authSubscriptions.add(
-      _db
-          .collection('favorites')
-          .snapshots()
-          .listen(
-            (snap) {
-              _favoritesCache = snap.docs
-                  .map((d) => FavoriteTask.fromMap(d.data()))
-                  .toList();
-              if (!favoritesDone.isCompleted) favoritesDone.complete();
-              _favoritesChanges.add(null);
-            },
-            onError: (_) {
-              if (!favoritesDone.isCompleted) favoritesDone.complete();
-            },
-          ),
-    );
-
-    _authSubscriptions.add(
-      _db
-          .collection('goals')
-          .snapshots()
-          .listen(
-            (snap) {
-              _goalsCache = snap.docs
-                  .map((d) => Goal.fromMap(d.data()))
-                  .toList();
-              if (!goalsDone.isCompleted) goalsDone.complete();
-              _goalsChanges.add(null);
-            },
-            onError: (_) {
-              if (!goalsDone.isCompleted) goalsDone.complete();
-            },
-          ),
-    );
-
-    // Criteria are now genuine Firestore SUBCOLLECTION documents at
-    // `goals/{goalId}/criteria/{criteriaId}` (see criterion_model.dart doc
-    // comment) rather than a single flat top-level collection. A
-    // `collectionGroup('criteria')` query is the correct Firestore
-    // mechanism to listen to every criterion document across every goal
-    // at once, regardless of which goal it's nested under — required so
-    // `getCriteriaForEmployee(uid)` can still scan one unified in-memory
-    // cache exactly as before.
-    _authSubscriptions.add(
-      _db
-          .collectionGroup('criteria')
-          .snapshots()
-          .listen(
-            (snap) {
-              _criteriaCache = snap.docs
-                  .map((d) => Criterion.fromMap(d.data()))
-                  .toList();
-              if (!criteriaDone.isCompleted) criteriaDone.complete();
-              _criteriaChanges.add(null);
-            },
-            onError: (Object error) {
-              // CRITICAL: previously this handler silently discarded the
-              // error with no logging — if this collectionGroup query was
-              // ever rejected by Firestore Security Rules (as it genuinely
-              // WAS until the top-level `match /{path=**}/criteria/{..}`
-              // rule was added — see firestore.rules), `_criteriaCache`
-              // would permanently stay empty with ZERO indication to the
-              // developer or user that anything had failed. Now logged
-              // loudly in debug builds so a future rules regression is
-              // immediately visible instead of silently invisible.
-              if (kDebugMode) {
-                debugPrint(
-                  'FirestoreService: collectionGroup("criteria") listener '
-                  'error — criteria will NOT load. This usually means '
-                  'Firestore Security Rules are rejecting the query '
-                  '(check for a top-level `match /{path=**}/criteria/{id}` '
-                  'rule). Error: $error',
-                );
-              }
-              if (!criteriaDone.isCompleted) criteriaDone.complete();
-            },
-          ),
-    );
-
-    // ---- polls (top-level; votes deliberately NOT cached here — see
-    //      poll_model.dart doc comment) ----
-    _authSubscriptions.add(
-      _db
-          .collection('polls')
-          .snapshots()
-          .listen(
-            (snap) {
-              _pollsCache = snap.docs
-                  .map((d) => AppPoll.fromMap(d.data()))
-                  .toList();
-              if (!pollsDone.isCompleted) pollsDone.complete();
-              _pollsChanges.add(null);
-            },
-            onError: (_) {
-              if (!pollsDone.isCompleted) pollsDone.complete();
-            },
-          ),
-    );
-
-    // ---- notifications (top-level; every signed-in user's own
-    //      notifications are filtered client-side by `recipientUid` — same
-    //      unfiltered-listen + client-side-filter pattern as every other
-    //      collection in this service, see the class-level security-rules
-    //      doc comment) ----
-    _authSubscriptions.add(
-      _db
-          .collection('notifications')
-          .snapshots()
-          .listen(
-            (snap) {
-              _notificationsCache = snap.docs
-                  .map((d) => AppNotification.fromMap(d.data()))
-                  .toList();
-              if (!notificationsDone.isCompleted) {
-                notificationsDone.complete();
-              }
-              _notificationsChanges.add(null);
-            },
-            onError: (_) {
-              if (!notificationsDone.isCompleted) {
-                notificationsDone.complete();
-              }
-            },
-          ),
-    );
+    if (privileged) {
+      _listenUnion([_db.collection('invitations')], invitationsDone, (docs) {
+        _invitationsCache = docs.map((doc) => Invitation.fromMap(doc.data())).toList();
+        _invitationsChanges.add(null);
+      }, label: 'invitations');
+    } else {
+      invitationsDone.complete();
+    }
 
     await Future.wait([
-      usersDone.future,
-      tasksDone.future,
-      historyDone.future,
-      calendarDone.future,
-      icsDone.future,
-      messagesDone.future,
-      documentsDone.future,
-      meetingsDone.future,
-      contactsDone.future,
-      favoritesDone.future,
-      goalsDone.future,
-      criteriaDone.future,
-      pollsDone.future,
-      notificationsDone.future,
+      usersDone.future, tasksDone.future, historyDone.future, calendarDone.future,
+      icsDone.future, messagesDone.future, documentsDone.future, meetingsDone.future,
+      contactsDone.future, favoritesDone.future, goalsDone.future, criteriaDone.future,
+      pollsDone.future, notificationsDone.future, invitationsDone.future,
     ]).timeout(const Duration(seconds: 15), onTimeout: () => []);
-
     _authInitialized = true;
   }
 
@@ -609,11 +574,18 @@ class FirestoreService {
   /// state rather than accumulating duplicate listeners or briefly showing
   /// the previous account's cached data.
   static Future<void> resetAuthenticatedState() async {
+    final historySubscriptions = _taskHistorySubscriptions.values.toList();
+    _taskHistorySubscriptions.clear();
+    _taskHistoryParts.clear();
+    for (final sub in historySubscriptions) {
+      await sub.cancel();
+    }
     for (final sub in _authSubscriptions) {
       await sub.cancel();
     }
     _authSubscriptions.clear();
     _usersCache = [];
+    _invitationsCache = [];
     _tasksCache = [];
     _historyCache = [];
     _calendarRawCache = [];
@@ -858,7 +830,12 @@ class FirestoreService {
 
   static AppUser? getManager() {
     for (final u in _usersCache) {
-      if (u.role == UserRole.manager) return u;
+      if (u.role == UserRole.manager && u.hasManagerAccess) return u;
+    }
+    // The retained operational account can hold manager permissions while
+    // keeping its own identity and original role.
+    for (final u in _usersCache) {
+      if (u.hasManagerAccess) return u;
     }
     return null;
   }
@@ -1041,7 +1018,7 @@ class FirestoreService {
   static Future<void> saveInvitation(Invitation invite) async {
     await _db
         .collection('invitations')
-        .doc(invite.inviteId)
+        .doc(invite.token)
         .set(invite.toMap());
   }
 
@@ -1052,21 +1029,19 @@ class FirestoreService {
     return null;
   }
 
-  /// Reads one invitation directly from Firestore instead of relying only
-  /// on the public listener cache. This closes the short synchronization
-  /// window immediately after a manager creates and shares a link, where a
-  /// newly opened browser could render before its first cache snapshot.
+  /// A token is an unguessable document ID. A visitor can read that one
+  /// invitation without permission to enumerate the invitations collection.
   static Future<Invitation?> getInvitationByTokenFresh(String token) async {
     final normalized = token.trim();
-    if (normalized.isEmpty) return null;
+    if (!RegExp(r'^[a-f0-9-]{36}$').hasMatch(normalized)) return null;
     try {
-      final query = await _db
+      final snapshot = await _db
           .collection('invitations')
-          .where('token', isEqualTo: normalized)
-          .limit(1)
+          .doc(normalized)
           .get(const GetOptions(source: Source.server));
-      if (query.docs.isEmpty) return null;
-      return Invitation.fromMap(query.docs.first.data());
+      final data = snapshot.data();
+      if (data == null || data['token'] != normalized) return null;
+      return Invitation.fromMap(data);
     } catch (_) {
       // The live cache remains a safe fallback for transient connectivity
       // failures after initPublic has already completed.
@@ -1087,31 +1062,21 @@ class FirestoreService {
     required AppUser newUser,
   }) async {
     try {
-      return await _db.runTransaction<AppUser?>((tx) async {
-        final inviteQuery = await _db
-            .collection('invitations')
-            .where('token', isEqualTo: token)
-            .limit(1)
-            .get();
-
-        if (inviteQuery.docs.isEmpty) return null;
-        final inviteDoc = inviteQuery.docs.first;
+      final normalized = token.trim();
+      if (!RegExp(r'^[a-f0-9-]{36}$').hasMatch(normalized)) return null;
+      final inviteRef = _db.collection('invitations').doc(normalized);
+      final userRef = _db.collection('users').doc(newUser.uid);
+      final registered = await _db.runTransaction<AppUser?>((tx) async {
+        final inviteDoc = await tx.get(inviteRef);
         final inviteData = inviteDoc.data();
-        if (inviteData['status'] != InvitationStatus.pending.name) {
+        if (inviteData == null ||
+            inviteData['token'] != normalized ||
+            inviteData['status'] != InvitationStatus.pending.name) {
           return null; // already used or invalid
         }
 
-        final emailQuery = await _db
-            .collection('users')
-            .where('email', isEqualTo: newUser.email)
-            .limit(1)
-            .get();
-        if (emailQuery.docs.isNotEmpty) {
-          return null; // email already registered
-        }
-
-        tx.set(_db.collection('users').doc(newUser.uid), newUser.toMap());
-        tx.update(inviteDoc.reference, {
+        tx.set(userRef, {...newUser.toMap(), 'invitationToken': normalized});
+        tx.update(inviteRef, {
           'status': InvitationStatus.used.name,
           'usedAt': DateTime.now().toIso8601String(),
           'usedByUid': newUser.uid,
@@ -1119,6 +1084,14 @@ class FirestoreService {
 
         return newUser;
       });
+      if (registered != null) {
+        // The consumed token is needed only for the rules' atomic check.
+        // Approval can also remove it if this best-effort cleanup is delayed.
+        try {
+          await userRef.update({'invitationToken': FieldValue.delete()});
+        } catch (_) {}
+      }
+      return registered;
     } catch (_) {
       return null;
     }
