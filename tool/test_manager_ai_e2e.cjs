@@ -18,7 +18,7 @@ async function main() {
   for (const doc of users.docs) {
     const data = doc.data();
     const employeeNumber = String(data.employeeNumber || '').replace(/\D/g, '');
-    if (data.accountStatus === 'active' && (data.role === 'manager' || employeeNumber === '400161')) {
+    if (data.accountStatus === 'active' && data.role === 'manager') {
       manager = {uid: doc.id};
       break;
     }

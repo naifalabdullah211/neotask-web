@@ -6,6 +6,7 @@ import 'package:uuid/uuid.dart';
 import '../models/automation_rule_model.dart';
 import '../models/custom_form_model.dart';
 import '../models/task_model.dart';
+import '../utils/user_directory.dart';
 
 class WorkflowService {
   WorkflowService._();
@@ -173,7 +174,7 @@ class WorkflowService {
           password: row['password'] as String,
         );
         final now = DateTime.now().toIso8601String();
-        await _db.collection('users').doc(credential.user!.uid).set({
+        final userData = <String, dynamic>{
           'uid': credential.user!.uid,
           'name': (row['name'] as String).trim(),
           'email': email,
@@ -187,7 +188,14 @@ class WorkflowService {
           'soundTasksEnabled': true,
           'remindersEnabled': true,
           'weeklyCapacityHours': 40,
-        });
+        };
+        final batch = _db.batch();
+        batch.set(_db.collection('users').doc(credential.user!.uid), userData);
+        batch.set(
+          _db.collection('user_directory').doc(credential.user!.uid),
+          userDirectoryEntry(userData),
+        );
+        await batch.commit();
         createdCount++;
         results.add({
           'index': index,

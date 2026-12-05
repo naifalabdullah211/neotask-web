@@ -19,6 +19,7 @@ const {
   runTransaction,
   serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   where,
   writeBatch,
@@ -58,6 +59,10 @@ function bootstrapTransaction(database, uid, proof) {
       weeklyCapacityHours: 40,
       managerWelcomeVersion: 0,
       bootstrapProof: proof,
+    });
+    transaction.set(doc(database, "user_directory", uid), {
+      uid, name: "Official Manager", employeeNumber: "900001",
+      role: "manager", accountStatus: "active", remindersEnabled: true,
     });
     transaction.set(lockRef, {
       createdBy: uid,
@@ -192,14 +197,18 @@ async function seedPrivacyFixtures() {
     const db = context.firestore();
     for (const [uid, role, accountStatus, employeeNumber] of [
       ['manager', 'manager', 'active', '900001'],
-      ['owner', 'designer', 'active', '400161'],
+      ['owner', 'manager', 'active', '400161'],
+      ['impostor', 'employee', 'active', '400161'],
       ['observer', 'designer', 'active', '400200'],
       ['alice', 'employee', 'active', '100001'],
       ['bob', 'employee', 'active', '100002'],
       ['pending', 'employee', 'pendingApproval', '100003'],
       ['deleted', 'employee', 'deleted', '100004'],
     ]) {
-      await setDoc(doc(db, 'users', uid), {uid, role, accountStatus, employeeNumber});
+      await setDoc(doc(db, 'users', uid), {uid, name:uid, role, accountStatus, employeeNumber, remindersEnabled:true, email:`${uid}@example.test`});
+      if (accountStatus === 'active' && role !== 'designer') {
+        await setDoc(doc(db, 'user_directory', uid), {uid, name:uid, role, accountStatus, employeeNumber, remindersEnabled:true});
+      }
     }
     await setDoc(doc(db, 'tasks', 'alice-task'), {assignedTo:'alice', assignedBy:'manager'});
     await setDoc(doc(db, 'tasks', 'pending-transfer'), {
@@ -217,6 +226,7 @@ async function seedPrivacyFixtures() {
     await setDoc(doc(db, 'contacts', 'alice-contact'), {createdBy:'alice'});
     await setDoc(doc(db, 'meetings', 'alice-meeting'), {createdBy:'alice', participantUids:['alice']});
     await setDoc(doc(db, 'polls', 'alice-poll'), {createdBy:'manager', participantUids:['alice']});
+    await setDoc(doc(db, 'poll_reports', 'alice-poll'), {pollId:'alice-poll', responses:['private']});
   });
 }
 
@@ -248,6 +258,62 @@ test('private employee records require ownership or participation', async () => 
   await assertFails(getDocs(collection(pending,'users')));
   await assertSucceeds(getDoc(doc(bob,'tasks','approved-transfer')));
   await assertFails(getDoc(doc(bob,'tasks','pending-transfer')));
+  await assertFails(getDoc(doc(alice,'poll_reports','alice-poll')));
+  await assertSucceeds(getDoc(doc(manager,'poll_reports','alice-poll')));
+  await assertFails(getDoc(doc(testEnv.authenticatedContext('impostor').firestore(),'tasks','alice-task')));
+});
+
+test('full profiles stay private while active colleagues see a minimal directory', async () => {
+  await seedPrivacyFixtures();
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  const manager = testEnv.authenticatedContext('manager').firestore();
+  const pending = testEnv.authenticatedContext('pending').firestore();
+  await assertSucceeds(getDoc(doc(alice,'users','alice')));
+  await assertFails(getDoc(doc(alice,'users','bob')));
+  await assertFails(getDocs(collection(alice,'users')));
+  await assertSucceeds(getDoc(doc(manager,'users','bob')));
+  const directory = await assertSucceeds(getDocs(collection(alice,'user_directory')));
+  assert.equal(directory.docs.some((item) => item.id === 'observer'), false);
+  assert.equal(directory.docs.some((item) => item.id === 'owner'), true);
+  assert.equal(directory.docs.some((item) => 'email' in item.data()), false);
+  await assertFails(getDocs(collection(pending,'user_directory')));
+});
+
+test('directory entries match profiles and update atomically with approvals and preferences', async () => {
+  await seedPrivacyFixtures();
+  const manager = testEnv.authenticatedContext('manager').firestore();
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  const approval = writeBatch(manager);
+  approval.update(doc(manager,'users','pending'),{accountStatus:'active'});
+  approval.set(doc(manager,'user_directory','pending'), {
+    uid:'pending', name:'pending', employeeNumber:'100003', role:'employee', accountStatus:'active', remindersEnabled:true,
+  });
+  await assertSucceeds(approval.commit());
+  const preference = writeBatch(alice);
+  preference.update(doc(alice,'users','alice'),{remindersEnabled:false});
+  preference.update(doc(alice,'user_directory','alice'),{remindersEnabled:false});
+  await assertSucceeds(preference.commit());
+  await assertFails(updateDoc(doc(alice,'user_directory','alice'),{role:'manager'}));
+  await assertFails(updateDoc(doc(alice,'user_directory','alice'),{email:'private'}));
+  await assertFails(updateDoc(doc(alice,'user_directory','bob'),{name:'impostor'}));
+});
+
+test('poll reports require the actual ending transaction', async () => {
+  await seedPrivacyFixtures();
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(),'polls','expired'), {
+      createdBy:'manager', participantUids:['alice'], status:'active',
+      reportGenerated:false, deadline:Timestamp.fromDate(new Date('2020-01-01T00:00:00Z')),
+    });
+  });
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  await assertFails(setDoc(doc(bob,'poll_reports','expired'),{pollId:'expired'}));
+  await assertFails(setDoc(doc(alice,'poll_reports','expired'),{pollId:'expired'}));
+  const ending = writeBatch(alice);
+  ending.update(doc(alice,'polls','expired'),{status:'ended',reportGenerated:true});
+  ending.set(doc(alice,'poll_reports','expired'),{pollId:'expired'});
+  await assertSucceeds(ending.commit());
 });
 
 test('employee queries match the rules while unfiltered queries are rejected', async () => {

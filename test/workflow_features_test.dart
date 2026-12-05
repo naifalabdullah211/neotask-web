@@ -37,8 +37,8 @@ void main() {
       uid: 'owner-400161',
       name: 'نايف',
       email: '400161@neotask.local',
-      employeeNumber: AppUser.fullAccessEmployeeNumber,
-      role: UserRole.designer,
+      employeeNumber: '400161',
+      role: UserRole.manager,
       accountStatus: AccountStatus.active,
       createdAt: now,
     );
@@ -81,14 +81,14 @@ void main() {
   });
 
   test(
-    'employee number 400161 receives manager access under its own identity',
+    'owner retains manager access under its own identity',
     () {
       final owner = AppUser.fromMap({
         'uid': 'owner-400161',
         'name': 'Owner',
         'email': '400161@neotask.local',
         'employeeNumber': '400161',
-        'role': 'designer',
+        'role': 'manager',
         'accountStatus': 'active',
         'createdAt': DateTime(2026, 8, 2).toIso8601String(),
       });
@@ -96,9 +96,18 @@ void main() {
       expect(owner.hasManagerAccess, isTrue);
       expect(owner.uid, 'owner-400161');
       expect(owner.employeeNumber, '400161');
-      expect(owner.role, UserRole.designer);
+      expect(owner.role, UserRole.manager);
     },
   );
+
+  test('employee number alone does not grant manager access', () {
+    final user = AppUser(
+      uid: 'other-user', name: 'Employee', email: 'other@neotask.local',
+      employeeNumber: '400161', role: UserRole.employee,
+      accountStatus: AccountStatus.active, createdAt: DateTime(2026),
+    );
+    expect(user.hasManagerAccess, isFalse);
+  });
 
   test('ordinary employees do not receive manager access', () {
     final employee = AppUser.fromMap({

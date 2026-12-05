@@ -2,6 +2,7 @@ import 'package:flutter/material.dart' hide Text;
 import 'package:neotask_pro/widgets/localized_text.dart';
 import 'package:provider/provider.dart';
 
+import '../../models/user_model.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/locale_provider.dart';
 import '../../theme/app_theme.dart';
@@ -144,6 +145,26 @@ class PendingApprovalScreen extends StatelessWidget {
                             ),
                           ],
                           const SizedBox(height: AppSpacing.xxl),
+                          SizedBox(
+                            width: double.infinity,
+                            child: FilledButton.icon(
+                              onPressed: auth.isLoading ? null : () async {
+                                await context.read<AuthProvider>().refreshApproval();
+                                if (!context.mounted) return;
+                                final current = context.read<AuthProvider>();
+                                if (current.currentUser?.accountStatus ==
+                                    AccountStatus.pendingApproval) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text(current.authError ??
+                                      (english ? 'Still waiting for approval.' : 'الطلب ما زال بانتظار الموافقة.')),
+                                  );
+                                }
+                              },
+                              icon: const Icon(Icons.refresh_rounded),
+                              label: Text(english ? 'Refresh status' : 'تحديث حالة الطلب'),
+                            ),
+                          ),
+                          const SizedBox(height: AppSpacing.sm),
                           SizedBox(
                             width: double.infinity,
                             child: OutlinedButton.icon(

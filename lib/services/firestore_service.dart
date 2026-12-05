@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import '../utils/user_directory.dart';
 import '../models/user_model.dart';
 import '../models/task_model.dart';
 import '../models/invitation_model.dart';
@@ -300,6 +301,14 @@ class FirestoreService {
         'managerWelcomeVersion': 0,
         'bootstrapProof': setupProof,
       });
+      transaction.set(_db.collection('user_directory').doc(uid), {
+        'uid': uid,
+        'name': name,
+        'employeeNumber': employeeNumber,
+        'role': 'manager',
+        'accountStatus': 'active',
+        'remindersEnabled': true,
+      });
       transaction.set(lockRef, {
         'createdAt': now,
         'createdBy': uid,
@@ -319,9 +328,8 @@ class FirestoreService {
   }
 
   /// Sets up ONLY the listeners that are safe to run before any user is
-  /// signed in (per the security rules: `system/manager_lock` and
-  /// `invitations` are both public-read — see firestore.rules). Call this
-  /// once at app startup, before FirebaseAuth's session is even checked.
+  /// signed in. The manager lock is public; a specific invitation can be
+  /// read only when its unpredictable token is known. Call once at startup.
   static Future<void> initPublic() async {
     if (_publicInitialized) return;
     await initManagerStatus().timeout(
@@ -349,6 +357,7 @@ class FirestoreService {
     final uid = authUser.uid;
     final userRef = _db.collection('users').doc(uid);
     final ownSnapshot = await userRef.get();
+    if (FirebaseAuth.instance.currentUser?.uid != uid) return;
     final ownData = ownSnapshot.data();
     if (ownData == null) {
       _usersCache = [];
@@ -393,10 +402,47 @@ class FirestoreService {
     final notificationsDone = Completer<void>();
     final invitationsDone = Completer<void>();
 
-    _listenUnion([_db.collection('users')], usersDone, (docs) {
-      _usersCache = docs.map((doc) => AppUser.fromMap(doc.data())).toList();
-      _usersChanges.add(null);
-    }, label: 'users');
+    if (privileged) {
+      _listenUnion([_db.collection('users')], usersDone, (docs) {
+        _usersCache = docs.map((doc) => AppUser.fromMap(doc.data())).toList();
+        _usersChanges.add(null);
+      }, label: 'users');
+    } else {
+      var ownProfile = sessionUser;
+      var directory = <AppUser>[];
+      var ownLoaded = false;
+      var directoryLoaded = false;
+      void publishUsers() {
+        _usersCache = [
+          ownProfile,
+          ...directory.where((entry) => entry.uid != uid),
+        ];
+        _usersChanges.add(null);
+        if (ownLoaded && directoryLoaded && !usersDone.isCompleted) {
+          usersDone.complete();
+        }
+      }
+      _authSubscriptions.add(userRef.snapshots().listen((snapshot) {
+        final data = snapshot.data();
+        if (data != null) ownProfile = AppUser.fromMap(data);
+        ownLoaded = true;
+        publishUsers();
+      }, onError: (Object error, StackTrace stack) {
+        if (kDebugMode) debugPrint('Firestore own profile listener failed: $error');
+        ownLoaded = true;
+        publishUsers();
+      }));
+      _authSubscriptions.add(_db.collection('user_directory').snapshots().listen((snapshot) {
+        directory = snapshot.docs.map((doc) => AppUser.fromMap(doc.data())).toList();
+        directoryLoaded = true;
+        publishUsers();
+      }, onError: (Object error, StackTrace stack) {
+        if (kDebugMode) debugPrint('Firestore team directory listener failed: $error');
+        directory = [];
+        directoryLoaded = true;
+        publishUsers();
+      }));
+    }
 
     final taskCollection = _db.collection('tasks');
     _listenUnion(
@@ -768,7 +814,17 @@ class FirestoreService {
 
   // ---------------- USERS ----------------
   static Future<void> saveUser(AppUser user) async {
-    await _db.collection('users').doc(user.uid).set(user.toMap());
+    final profile = user.toMap();
+    final batch = _db.batch();
+    batch.set(_db.collection('users').doc(user.uid), profile);
+    final directoryRef = _db.collection('user_directory').doc(user.uid);
+    if (user.accountStatus == AccountStatus.active &&
+        (user.role != UserRole.designer || user.hasManagerAccess)) {
+      batch.set(directoryRef, userDirectoryEntry(profile));
+    } else {
+      batch.delete(directoryRef);
+    }
+    await batch.commit();
   }
 
   /// Persists only the one-time manager welcome acknowledgement. A partial
@@ -831,11 +887,6 @@ class FirestoreService {
   static AppUser? getManager() {
     for (final u in _usersCache) {
       if (u.role == UserRole.manager && u.hasManagerAccess) return u;
-    }
-    // The retained operational account can hold manager permissions while
-    // keeping its own identity and original role.
-    for (final u in _usersCache) {
-      if (u.hasManagerAccess) return u;
     }
     return null;
   }
